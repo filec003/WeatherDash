@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Weather Dash</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 0;
+      padding: 20px;
+      background: #f5f7fb;
+      color: #222;
+    }
+    header {
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0 0 5px 0;
+    }
+    .subtitle {
+      color: #555;
+      font-size: 0.9rem;
+    }
+    #status {
+      margin: 10px 0;
+      font-size: 0.9rem;
+    }
+    .controls {
+      margin: 10px 0 20px 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    select, input, button {
+      padding: 4px 8px;
+      font-size: 0.9rem;
+    }
+    .layout {
+      max-width: 1100px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 20px;
+    }
+    .chart-wrapper {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .chart-container, .card {
+      background: #fff;
+      padding: 20px;
+      border-radius: 12px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+    }
+    .chart-title {
+      margin: 0 0 8px 0;
+      font-size: 0.95rem;
+      font-weight: 600;
+    }
+    canvas.chart-canvas {
+      display: block;
+      width: 100% !important;
+      height: 260px !important;
+    }
+    .footer {
+      margin-top: 25px;
+      font-size: 0.8rem;
+      color: #777;
+      text-align: center;
+    }
+    .wind-info {
+      margin-bottom: 10px;
+      font-size: 0.9rem;
+    }
+    #windCanvas {
+      display: block;
+      margin: 0 auto;
+      background: #f9fafc;
+      border-radius: 50%;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Weather Dash</h1>
+    <div class="subtitle">Real-time data powered by Cloud Run + BigQuery</div>
+    <div id="status">Loading...</div>
+    <div class="controls">
+      <label for="citySelect">City:</label>
+      <select id="citySelect">
+        <option value="__none__">Select a city...</option>
+      </select>
+
+      <label style="margin-left: 12px;">Temp Units:</label>
+      <select id="tempUnitSelect">
+        <option value="c">°C</option>
+        <option value="f">°F</option>
+      </select>
+
+      <span style="margin-left: 12px; font-size: 0.85rem;">Add new city:</span>
+      <input id="cityInput" type="text" placeholder="e.g., San Diego" />
+      <button id="cityAddBtn" type="button">Collect Now</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <div class="chart-wrapper">
+      <div class="chart-container">
+        <p class="chart-title" id="tempChartTitle">Select a city to view temperature</p>
+        <canvas id="tempChart" class="chart-canvas"></canvas>
+      </div>
+
+      <div class="chart-container">
+        <p class="chart-title" id="humChartTitle">Select a city to view humidity</p>
+        <canvas id="humChart" class="chart-canvas"></canvas>
+      </div>
+    </div>
+
+    <div class="card">
+      <p class="chart-title">Wind Compass</p>
+      <div class="wind-info" id="windInfo">Select a city to see wind data.</div>
+      <canvas id="windCanvas" width="260" height="260"></canvas>
+    </div>
+  </div>
+
+  <div class="footer">
+    Auto-refreshes every 2 minutes
+  </div>
+
+  <script>
+    let tempChartInstance = null;
+    let humChartInstance = null;
+    let allPoints = [];
+    let currentCityFilter = "__none__";
+
+    const statusEl = document.getElementById('status');
+    const citySelectEl = document.getElementById('citySelect');
+    const cityInputEl = document.getElementById('cityInput');
+    const cityAddBtnEl = document.getElementById('cityAddBtn');
+    const tempUnitSelect = document.getElementById('tempUnitSelect');
+    const windInfoEl = document.getElementById('windInfo');
+    const windCanvas = document.getElementById('windCanvas');
+    const windCtx = windCanvas.getContext('2d');
+
+    function toF(c) { return (c * 9/5) + 32; }
+    function convertTemps(temps, unit) { return unit === "f" ? temps.map(toF) : temps; }
+
+    citySelectEl.addEventListener('change', () => {
+      currentCityFilter = citySelectEl.value;
+      renderCharts();
+      refreshWindCompass();
+    });
+
+    tempUnitSelect.addEventListener('change', renderCharts);
+
+    cityAddBtnEl.addEventListener('click', async () => {
+      const name = cityInputEl.value.trim();
+      if (!name) {
+        statusEl.textContent = "Enter a city name.";
+        return;
+      }
+
+      statusEl.textContent = `Collecting data for ${name}...`;
+      const res = await fetch(`/collect_city?name=${encodeURIComponent(name)}`);
+      const json = await res.json();
+
+      if (!res.ok || json.status !== "ok") {
+        statusEl.textContent = "Error collecting data.";
+        return;
+      }
+
+      cityInputEl.value = "";
+      await refreshAll();
+
+      const newCity = json.city;
+      const exists = [...citySelectEl.options].some(o => o.value === newCity);
+      if (!exists) {
+        const opt = document.createElement("option");
+        opt.value = newCity;
+        opt.textContent = newCity;
+        citySelectEl.appendChild(opt);
+      }
+
+      citySelectEl.value = newCity;
+      currentCityFilter = newCity;
+      renderCharts();
+      refreshWindCompass();
+      statusEl.textContent = `Collected data for ${json.city}`;
+    });
+
+    cityInputEl.addEventListener("keydown", e => {
+      if (e.key === "Enter") cityAddBtnEl.click();
+    });
+
+    async function fetchData() {
+      const res = await fetch("/data");
+      const json = await res.json();
+      allPoints = json.points || [];
+
+      const previous = citySelectEl.value;
+      const cities = [...new Set(allPoints.map(p => p.city))];
+
+      for (let i = citySelectEl.options.length - 1; i >= 1; i--) {
+        citySelectEl.remove(i);
+      }
+
+      cities.forEach(city => {
+        const opt = document.createElement("option");
+        opt.value = city;
+        opt.textContent = city;
+        citySelectEl.appendChild(opt);
+      });
+
+      if (cities.includes(previous)) {
+        citySelectEl.value = previous;
+        currentCityFilter = previous;
+      } else {
+        citySelectEl.value = "__none__";
+        currentCityFilter = "__none__";
+      }
+
+      if (allPoints.length) {
+        const last = allPoints[allPoints.length - 1];
+        statusEl.textContent = "Last update: " + new Date(last.timestamp).toLocaleString();
+      } else {
+        statusEl.textContent = "No data yet.";
+      }
+    }
+
+    function getFilteredPoints() {
+      if (currentCityFilter === "__none__") return [];
+      return allPoints.filter(p => p.city === currentCityFilter);
+    }
+
+    function buildChartData() {
+      const pts = getFilteredPoints();
+      if (!pts.length) return { labels: [], temps: [], hums: [] };
+
+      const sorted = [...pts].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+      return {
+        labels: sorted.map(p => new Date(p.timestamp).toLocaleString()),
+        temps: sorted.map(p => p.temperature),
+        hums: sorted.map(p => p.humidity)
+      };
+    }
+
+    function renderCharts() {
+      const { labels, temps, hums } = buildChartData();
+      const unit = tempUnitSelect.value;
+      const displayTemps = convertTemps(temps, unit);
+      const cityLabel = currentCityFilter === "__none__" ? "Select a city" : currentCityFilter;
+      const unitLabel = unit === "c" ? "°C" : "°F";
+
+      document.getElementById('tempChartTitle').textContent =
+        `${cityLabel} — Temperature (${unitLabel})`;
+      document.getElementById('humChartTitle').textContent =
+        `${cityLabel} — Humidity (%)`;
+
+      const tempCtx = document.getElementById('tempChart').getContext('2d');
+      const humCtx = document.getElementById('humChart').getContext('2d');
+
+      if (!tempChartInstance) {
+        tempChartInstance = new Chart(tempCtx, {
+          type: 'line',
+          data: { labels, datasets: [{ label: `Temperature (${unitLabel})`, data: displayTemps, fill: false }]},
+          options: { responsive: true, maintainAspectRatio: false }
+        });
+      } else {
+        tempChartInstance.data.labels = labels;
+        tempChartInstance.data.datasets[0].label = `Temperature (${unitLabel})`;
+        tempChartInstance.data.datasets[0].data = displayTemps;
+        tempChartInstance.update();
+      }
+
+      if (!humChartInstance) {
+        humChartInstance = new Chart(humCtx, {
+          type: 'line',
+          data: { labels, datasets: [{ label: 'Humidity (%)', data: hums, fill: false }]},
+          options: { responsive: true, maintainAspectRatio: false }
+        });
+      } else {
+        humChartInstance.data.labels = labels;
+        humChartInstance.data.datasets[0].data = hums;
+        humChartInstance.update();
+      }
+    }
+
+    async function refreshAll() {
+      await fetchData();
+      renderCharts();
+      await refreshWindCompass();
+    }
+
+    async function refreshWindCompass() {
+      if (currentCityFilter === "__none__") {
+        windInfoEl.textContent = "Select a city to see wind data.";
+        drawWindCompass(null);
+        return;
+      }
+
+      const res = await fetch(`/wind?city=${encodeURIComponent(currentCityFilter)}`);
+      const json = await res.json();
+
+      if (!res.ok || json.status !== "ok") {
+        windInfoEl.textContent = "Error loading wind data.";
+        drawWindCompass(null);
+        return;
+      }
+
+      const speed = json.windspeed;
+      const dir = json.winddirection;
+
+      windInfoEl.textContent =
+        `City: ${json.city} | Speed: ${speed.toFixed(1)} mph | Direction: ${dir.toFixed(0)}°`;
+
+      drawWindCompass({ speed, dir });
+    }
+
+    function drawWindCompass(wind) {
+      const ctx = windCtx;
+      const w = windCanvas.width;
+      const h = windCanvas.height;
+      const cx = w / 2;
+      const cy = h / 2;
+      const radius = Math.min(w, h) / 2 - 10;
+
+      ctx.clearRect(0, 0, w, h);
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, 2 * Math.PI);
+      ctx.strokeStyle = "#ccc";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = "#555";
+      ctx.font = "12px Arial";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("N", cx, cy - radius + 12);
+      ctx.fillText("S", cx, cy + radius - 12);
+      ctx.fillText("W", cx - radius + 12, cy);
+      ctx.fillText("E", cx + radius - 12, cy);
+
+      if (!wind) return;
+
+      const angleRad = (90 - wind.dir) * Math.PI / 180;
+
+      const arrowLength = radius * 0.7;
+      const arrowX = cx + arrowLength * Math.cos(angleRad);
+      const arrowY = cy - arrowLength * Math.sin(angleRad);
+
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(arrowX, arrowY);
+      ctx.strokeStyle = "#0077ff";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      const headSize = 10;
+      const a1 = angleRad + Math.PI / 8;
+      const a2 = angleRad - Math.PI / 8;
+
+      ctx.beginPath();
+      ctx.moveTo(arrowX, arrowY);
+      ctx.lineTo(
+        arrowX - headSize * Math.cos(a1),
+        arrowY + headSize * Math.sin(a1)
+      );
+      ctx.lineTo(
+        arrowX - headSize * Math.cos(a2),
+        arrowY + headSize * Math.sin(a2)
+      );
+      ctx.closePath();
+      ctx.fillStyle = "#0077ff";
+      ctx.fill();
+    }
+
+    refreshAll();
+    setInterval(refreshAll, 120000);
+  </script>
+</body>
+</html>
